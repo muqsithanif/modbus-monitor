@@ -1,0 +1,113 @@
+# Register map for every device the poller talks to.
+#
+# Nothing about a device is hardcoded in Python. Adding a new meter means
+# adding a block here — which is how gateway and SCADA software is actually
+# configured, and what makes this maintainable by someone who is not the author.
+#
+# scaling:
+#   linear   raw * gain + offset
+#   range    map a raw span onto an engineering span. Used for analogue
+#            transmitters: a 4-20 mA loop digitised to 0-27648 (Siemens) or
+#            0-65535 carries its own fault signal, because a reading below the
+#            4 mA floor means a broken wire, not a low measurement.
+
+poll_interval_seconds: 2
+
+devices:
+  - name: energy-meter-01
+    description: Three-phase energy meter on the main incomer
+    host: 127.0.0.1
+    port: 5020
+    unit_id: 1
+    registers:
+      - name: voltage_l1
+        address: 0
+        function: holding
+        data_type: uint16
+        unit: V
+        scaling: {type: linear, gain: 0.1, offset: 0}
+        alarm: {high: 245.0, low: 200.0, deadband: 2.0}
+
+      - name: current_l1
+        address: 1
+        function: holding
+        data_type: uint16
+        unit: A
+        scaling: {type: linear, gain: 0.01, offset: 0}
+        alarm: {high: 60.0, deadband: 1.0}
+
+      - name: active_power
+        address: 2
+        function: holding
+        data_type: int32
+        unit: kW
+        scaling: {type: linear, gain: 0.001, offset: 0}
+        alarm: {high: 45.0, deadband: 1.5}
+
+      - name: energy_total
+        address: 4
+        function: holding
+        data_type: uint32
+        unit: kWh
+        scaling: {type: linear, gain: 0.1, offset: 0}
+
+  - name: temp-transmitter-01
+    description: 4-20 mA temperature transmitter on the compressor outlet
+    host: 127.0.0.1
+    port: 5020
+    unit_id: 2
+    registers:
+      - name: outlet_temperature
+        address: 0
+        function: input
+        data_type: uint16
+        unit: "C"
+        # 4-20 mA digitised to 0-27648; 0-150 C across the live span.
+        scaling:
+          type: range
+          raw_min: 5530      # 4 mA
+          raw_max: 27648     # 20 mA
+          eng_min: 0.0
+          eng_max: 150.0
+          underrange_raw: 4700   # below this the loop is broken, not cold
+        alarm: {high: 95.0, deadband: 3.0}
+
+      - name: outlet_pressure
+        address: 1
+        function: input
+        data_type: uint16
+        unit: bar
+        scaling:
+          type: range
+          raw_min: 5530
+          raw_max: 27648
+          eng_min: 0.0
+          eng_max: 16.0
+          underrange_raw: 4700
+        alarm: {high: 12.0, low: 2.0, deadband: 0.4}
+
+  - name: motor-starter-01
+    description: Conveyor motor starter status and runtime
+    host: 127.0.0.1
+    port: 5020
+    unit_id: 3
+    registers:
+      - name: motor_running
+        address: 0
+        function: coil
+        data_type: bool
+        unit: ""
+
+      - name: motor_fault
+        address: 1
+        function: coil
+        data_type: bool
+        unit: ""
+        alarm: {on_true: true}
+
+      - name: run_hours
+        address: 0
+        function: holding
+        data_type: uint32
+        unit: h
+        scaling: {type: linear, gain: 0.1, offset: 0}

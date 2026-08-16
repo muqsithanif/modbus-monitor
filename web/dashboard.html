@@ -1,0 +1,187 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Modbus Monitor</title>
+<style>
+  :root {
+    --bg: #0f1419; --panel: #171d24; --line: #232c36;
+    --text: #e4e9ef; --dim: #7d8b9a;
+    --good: #3fb950; --uncertain: #d29922; --fault: #f85149; --stale: #6e7681;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; padding: 24px;
+    font: 14px/1.5 "Segoe UI", system-ui, sans-serif;
+    background: var(--bg); color: var(--text);
+  }
+  header { display: flex; align-items: baseline; gap: 16px; margin-bottom: 4px; }
+  h1 { font-size: 20px; margin: 0; letter-spacing: .3px; }
+  .sub { color: var(--dim); font-size: 13px; }
+  #status { margin-left: auto; font-size: 12px; color: var(--dim); }
+
+  .banner {
+    margin: 16px 0; padding: 10px 14px; border-radius: 6px;
+    background: #2d1618; border: 1px solid #5c2226; color: #ffa198;
+    font-size: 13px; display: none;
+  }
+  .banner.on { display: block; }
+
+  .grid {
+    display: grid; gap: 12px; margin-top: 16px;
+    grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
+  }
+  .card {
+    background: var(--panel); border: 1px solid var(--line);
+    border-radius: 8px; padding: 14px 16px;
+  }
+  .card.alarm { border-color: #5c2226; background: #1d1618; }
+  .name { font-size: 11px; color: var(--dim); text-transform: uppercase;
+          letter-spacing: .07em; }
+  .dev  { font-size: 11px; color: #566674; margin-top: 1px; }
+  .val  { font-size: 27px; font-weight: 600; margin: 6px 0 2px;
+          font-variant-numeric: tabular-nums; }
+  .unit { font-size: 14px; color: var(--dim); font-weight: 400; margin-left: 3px; }
+  .q { display: inline-flex; align-items: center; gap: 5px; font-size: 11px; }
+  .dot { width: 7px; height: 7px; border-radius: 50%; display: inline-block; }
+  .good .dot { background: var(--good); }      .good { color: var(--good); }
+  .uncertain .dot { background: var(--uncertain); } .uncertain { color: var(--uncertain); }
+  .fault .dot { background: var(--fault); }    .fault { color: var(--fault); }
+  .stale .dot { background: var(--stale); }    .stale { color: var(--stale); }
+  canvas { width: 100%; height: 34px; margin-top: 8px; display: block; }
+
+  h2 { font-size: 12px; text-transform: uppercase; letter-spacing: .07em;
+       color: var(--dim); margin: 28px 0 8px; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th { text-align: left; font-weight: 500; color: var(--dim); font-size: 11px;
+       text-transform: uppercase; letter-spacing: .05em;
+       padding: 6px 10px; border-bottom: 1px solid var(--line); }
+  td { padding: 7px 10px; border-bottom: 1px solid var(--line); }
+  tr:last-child td { border-bottom: none; }
+  .raised { color: var(--fault); } .cleared { color: var(--good); }
+  .muted { color: var(--dim); }
+</style>
+</head>
+<body>
+
+<header>
+  <h1>Modbus Monitor</h1>
+  <span class="sub">live plant values over Modbus TCP</span>
+  <span id="status">connecting…</span>
+</header>
+
+<div class="banner" id="banner"></div>
+
+<div class="grid" id="cards"></div>
+
+<h2>Alarm log</h2>
+<table>
+  <thead><tr><th>Time</th><th>Point</th><th>Event</th><th>Value</th><th>Threshold</th></tr></thead>
+  <tbody id="alarms"><tr><td colspan="5" class="muted">no events yet</td></tr></tbody>
+</table>
+
+<script>
+const QUALITY_ORDER = { fault: 0, stale: 1, uncertain: 2, good: 3 };
+const history = new Map();
+
+function clock(iso) {
+  return new Date(iso).toLocaleTimeString([], { hour12: false });
+}
+
+// Small dependency-free sparkline. A charting library would be more code to
+// load than the whole page for what amounts to a polyline.
+function spark(canvas, values) {
+  const ratio = window.devicePixelRatio || 1;
+  const w = canvas.clientWidth, h = canvas.clientHeight;
+  canvas.width = w * ratio; canvas.height = h * ratio;
+  const ctx = canvas.getContext('2d');
+  ctx.scale(ratio, ratio);
+  ctx.clearRect(0, 0, w, h);
+  if (values.length < 2) return;
+
+  const min = Math.min(...values), max = Math.max(...values);
+  const span = (max - min) || 1;
+  const step = w / (values.length - 1);
+  const y = v => h - 3 - ((v - min) / span) * (h - 6);
+
+  ctx.beginPath();
+  values.forEach((v, i) => i ? ctx.lineTo(i * step, y(v)) : ctx.moveTo(0, y(v)));
+  ctx.strokeStyle = '#3d7dd8'; ctx.lineWidth = 1.5;
+  ctx.lineJoin = 'round'; ctx.stroke();
+
+  ctx.lineTo(w, h); ctx.lineTo(0, h); ctx.closePath();
+  ctx.fillStyle = 'rgba(61,125,216,.12)'; ctx.fill();
+}
+
+function card(p, alarming) {
+  const key = `${p.device}/${p.register}`;
+  return `
+    <div class="card ${alarming ? 'alarm' : ''}" data-key="${key}">
+      <div class="name">${p.register.replace(/_/g, ' ')}</div>
+      <div class="dev">${p.device}</div>
+      <div class="val">${p.quality === 'stale' ? '—' : p.value.toFixed(2)}<span class="unit">${p.unit || ''}</span></div>
+      <span class="q ${p.quality}"><span class="dot"></span>${p.quality}${alarming ? ' · alarm' : ''}</span>
+      <canvas></canvas>
+    </div>`;
+}
+
+async function refresh() {
+  try {
+    const [latest, alarms] = await Promise.all([
+      fetch('/api/latest').then(r => r.json()),
+      fetch('/api/alarms?limit=25').then(r => r.json()),
+    ]);
+
+    const active = new Set(latest.active_alarms.map(a => `${a.device}/${a.register}`));
+    const points = latest.points.slice().sort((a, b) =>
+      QUALITY_ORDER[a.quality] - QUALITY_ORDER[b.quality] ||
+      a.device.localeCompare(b.device) || a.register.localeCompare(b.register));
+
+    document.getElementById('cards').innerHTML =
+      points.map(p => card(p, active.has(`${p.device}/${p.register}`))).join('');
+
+    for (const p of points) {
+      const key = `${p.device}/${p.register}`;
+      if (p.quality !== 'stale') {
+        const series = history.get(key) || [];
+        series.push(p.value);
+        if (series.length > 60) series.shift();
+        history.set(key, series);
+      }
+      const el = document.querySelector(`[data-key="${key}"] canvas`);
+      if (el) spark(el, history.get(key) || []);
+    }
+
+    const banner = document.getElementById('banner');
+    if (latest.active_alarms.length) {
+      banner.classList.add('on');
+      banner.textContent = `${latest.active_alarms.length} active alarm(s): ` +
+        latest.active_alarms.map(a => `${a.device}/${a.register} (${a.kind})`).join(', ');
+    } else {
+      banner.classList.remove('on');
+    }
+
+    document.getElementById('alarms').innerHTML = alarms.length
+      ? alarms.map(a => `
+          <tr>
+            <td class="muted">${clock(a.at)}</td>
+            <td>${a.device}/${a.register}</td>
+            <td class="${a.action}">${a.kind} ${a.action}</td>
+            <td>${a.value == null ? '—' : a.value.toFixed(2)}</td>
+            <td class="muted">${a.threshold == null ? '—' : a.threshold.toFixed(2)}</td>
+          </tr>`).join('')
+      : '<tr><td colspan="5" class="muted">no events yet</td></tr>';
+
+    document.getElementById('status').textContent =
+      `${points.length} points · updated ${new Date().toLocaleTimeString([], {hour12: false})}`;
+  } catch (err) {
+    document.getElementById('status').textContent = 'poller unreachable';
+  }
+}
+
+refresh();
+setInterval(refresh, 2000);
+</script>
+</body>
+</html>
