@@ -1,25 +1,35 @@
 # Modbus Monitor
 
-Polls industrial equipment over Modbus TCP, converts raw registers into engineering units, evaluates alarms with hysteresis, and serves the result as a live dashboard.
+Polls industrial equipment over the network, turns its raw numbers into real measurements, decides when those measurements should raise an alarm, and shows the result on a live dashboard.
 
-A plant simulator ships with it, so the pipeline runs end to end without hardware.
+A plant simulator ships alongside it, so the whole pipeline runs end to end without any hardware.
+
+---
+
+## The problem with reading a meter
+
+**Modbus** is the protocol most industrial equipment speaks. It is old, simple, and almost universal, and its simplicity is the source of the work here.
+
+A Modbus device exposes a list of numbered slots called registers. Reading one gives you sixteen bits and nothing else. The protocol does not tell you whether those bits are a whole number or half of a larger one, whether they are signed, what unit they represent, or what scale to apply. All of that lives in the device's manual and has to be supplied by the software reading it.
+
+So a working monitor is not mostly about the protocol. It is about everything that has to be layered on top before a register value becomes a number an operator can act on.
 
 ---
 
 ## Why the parts are shaped this way
 
-Reading a register is straightforward. Everything below exists because plant data misbehaves in specific, documented ways.
+Each row below exists because plant data misbehaves in a specific, documented way.
 
-| Reality on site | Response in this system |
+| What happens on site | What this system does about it |
 |---|---|
-| A register holds sixteen anonymous bits, since Modbus defines no type system | Data type is declared per point, and 32-bit values are assembled with explicit word order |
-| A 4-20 mA transmitter reads 0 mA when its wire is cut | Values below the live-zero floor are flagged as **fault** rather than reported as a low measurement |
-| A value resting on a threshold raises and clears on every poll | Alarms use a **deadband** and clear only after the value returns past the threshold |
-| A broken sensor would raise both "fault" and "low" | A fault **suppresses** process alarms on that point instead of joining them |
-| One unreachable device could stall every other device | Each device polls independently, with its own exponential backoff |
-| A dashboard displaying the last good value without saying so | Unreachable points are recorded as **stale** and shown as `—` |
+| A register holds sixteen anonymous bits, and Modbus defines no types | The data type is declared per point, and 32-bit values are assembled from two registers with the word order stated explicitly |
+| A 4-20 mA transmitter reads 0 mA when its wire is cut | Readings below the live-zero floor are flagged as a **fault** rather than reported as a very low measurement |
+| A value sitting exactly on an alarm threshold raises and clears on every single poll | Alarms carry a **deadband**, so an alarm clears only after the value returns past the threshold by a margin |
+| A broken sensor would otherwise raise both "fault" and "low reading" at once | A fault **suppresses** the process alarms on that point instead of joining them, so the operator sees one problem, not two |
+| One unreachable device could stall polling for every other device | Each device is polled independently, with its own retry backoff |
+| A dashboard keeps showing the last good value and never says it is old | Unreachable points are recorded as **stale** and displayed as `—` |
 
-Every device and register lives in `config/devices.yaml`. No device is hardcoded in Python, so adding a meter is a configuration change. Gateway and SCADA products are configured the same way.
+Every device and register lives in `config/devices.yaml`. Nothing is hardcoded in Python, so adding a meter is a configuration change rather than a code change. Commercial gateway and SCADA products are configured the same way, for the same reason.
 
 ---
 
@@ -39,37 +49,39 @@ python main.py
 
 Open <http://127.0.0.1:8000>.
 
-To exercise the fault path, break the transmitter loop 60 seconds in:
+To watch the fault handling work, break the transmitter loop sixty seconds in:
 
 ```bash
 python simulator/plc_simulator.py --fault-after 60
 ```
 
-The temperature point turns red, its quality flips to `fault`, and the alarm log records the high alarm clearing as the fault is raised.
+The temperature point turns red, its quality flips to `fault`, and the alarm log shows the high-temperature alarm being cleared as the fault is raised. That is the suppression rule from the table above, visible in one screen.
 
 ---
 
-## What the simulator represents
+## What the simulator stands in for
 
-Three slave units behind one TCP port, matching how a serial-to-TCP gateway fronts several RS485 devices on a single IP address.
+Three slave devices sharing one TCP port, which is how a serial-to-Ethernet gateway presents several RS485 devices behind a single IP address.
 
 | Unit | Device | Points |
 |---|---|---|
-| 1 | Three-phase energy meter | voltage, current, active power *(int32)*, energy counter *(uint32)* |
-| 2 | 4-20 mA transmitters | outlet temperature, outlet pressure |
-| 3 | Motor starter | running coil, fault coil, run hours *(uint32)* |
+| 1 | Three-phase energy meter | Voltage, current, active power *(32-bit)*, energy counter *(32-bit unsigned)* |
+| 2 | 4-20 mA transmitters | Outlet temperature, outlet pressure |
+| 3 | Motor starter | Running contact, fault contact, run hours *(32-bit unsigned)* |
 
-Values move the way the physical equipment moves. Mains voltage wanders around nominal. Outlet temperature tracks load with thermal lag and crosses its alarm threshold under sustained load. The energy counter increases monotonically. The motor trips at intervals and restarts.
+The values move the way the real equipment moves, not as random noise. Mains voltage wanders around its nominal figure. Outlet temperature follows load with thermal lag and crosses its alarm threshold under sustained demand. The energy counter only ever increases. The motor trips occasionally and restarts.
+
+That fidelity matters because a monitor tested against random numbers will pass tests that a real plant would fail.
 
 ---
 
-## Scaling
+## Turning registers into measurements
 
-Two forms, both declared in configuration.
+Two forms of conversion, both declared in configuration rather than in code.
 
-**Linear**, computed as `raw × gain + offset`. A meter reporting 2338 for 233.8 V uses `gain: 0.1`.
+**Linear** conversion is `raw × gain + offset`. A meter reporting 2338 for 233.8 volts uses a gain of 0.1.
 
-**Range**, mapping a raw span onto an engineering span for analogue transmitters:
+**Range** conversion maps a span of raw values onto a span of engineering values, which is what analogue transmitters need:
 
 ```yaml
 scaling:
@@ -81,22 +93,26 @@ scaling:
   underrange_raw: 4700 # below this the loop is broken
 ```
 
-The `underrange_raw` line carries the diagnostic value. A 4-20 mA loop encodes its own health: the live zero at 4 mA means a healthy sensor reading its minimum still draws current, so an absence of current indicates a cut wire. Without that floor, a broken transmitter reports a confident 0 °C.
+The last line is the one that matters most, and it needs the convention explained.
 
-Between the floor and 4 mA the loop is alive but outside its calibrated span, so the reading is marked **uncertain** rather than good or faulted.
+An industrial transmitter reports its measurement as a current between 4 and 20 milliamps. The lower bound is 4 rather than 0 on purpose, and it is called a **live zero**. A healthy sensor reading its absolute minimum still draws 4 mA, so an absence of current cannot be a valid measurement. It can only mean a broken wire, a dead transmitter, or a disconnected terminal.
+
+`underrange_raw` is the floor below which the system stops believing the reading. Without it, a transmitter with a cut cable reports a confident and entirely fictional 0 °C, and every downstream alarm behaves as though the process were cold.
+
+Between that floor and the 4 mA point the loop is alive but reading outside its calibrated span, so the value is marked **uncertain** rather than either trusted or discarded.
 
 ---
 
 ## Quality flags
 
-Every stored reading carries one. A number without its quality flag cannot be used.
+Every stored reading carries one, because a number without its quality cannot be acted on.
 
 | Flag | Meaning |
 |---|---|
-| `good` | Read successfully, within calibrated span |
+| `good` | Read successfully, within the calibrated span |
 | `uncertain` | Read successfully, below the calibrated span |
-| `fault` | Sensor or loop failure; the value is not a measurement |
-| `stale` | Device unreachable this cycle |
+| `fault` | Sensor or loop failure. The value is not a measurement |
+| `stale` | The device could not be reached this cycle |
 
 ---
 
@@ -108,7 +124,7 @@ Every stored reading carries one. A number without its quality flag cannot be us
 | `GET` | `/api/latest` | Current value of every point, plus active alarms |
 | `GET` | `/api/history/{device}/{register}` | Recent samples for one point |
 | `GET` | `/api/alarms` | Alarm event log |
-| `GET` | `/api/points` | Configured register map |
+| `GET` | `/api/points` | The configured register map |
 | `GET` | `/api/health` | Device and point counts |
 
 ---
@@ -119,23 +135,25 @@ Every stored reading carries one. A number without its quality flag cannot be us
 pytest -q
 ```
 
-32 tests, covering the behaviour that is easy to get wrong rather than the accessors:
+Thirty-two tests, aimed at the behaviour that is easy to get wrong rather than at accessors.
 
-- **Decoding.** A 32-bit value with its words swapped remains plausible while being wrong by orders of magnitude; `0xFFFF` reads as 65535 or as -1 depending on the declared type
-- **Scaling.** 12 mA lands at mid-span; a broken loop registers as a fault rather than a cold reading; an inverted raw span is rejected at load time
-- **Alarms.** Dropping just below a threshold does not clear an alarm, which is the purpose of the deadband; a fault clears the high alarm rather than adding to it; points without rules never alarm
+**Decoding.** A 32-bit value assembled with its two halves in the wrong order stays plausible while being wrong by orders of magnitude, which is why word order is declared rather than assumed. The value `0xFFFF` reads as 65535 or as −1 depending entirely on the declared type.
 
-Config validation is strict and runs at startup. A coil declared as `uint16`, an alarm with no conditions, a `low` above its `high`, or duplicate register names all refuse to load, rather than surfacing hours later as a wrong reading.
+**Scaling.** A 12 mA input lands at mid-span. A broken loop registers as a fault rather than a cold reading. A range configured with its minimum above its maximum is rejected when the file loads.
 
-An end-to-end check runs the simulator, poller, and API together and verifies that live values land in their expected physical ranges.
+**Alarms.** Dropping just below a threshold does not clear an alarm, which is the whole purpose of the deadband. A fault clears the high alarm rather than adding to it. Points with no rules configured never alarm.
+
+Configuration validation is deliberately strict and runs at startup rather than on first use. A coil declared as a 16-bit integer, an alarm with no conditions, a low limit above its high limit, or two registers sharing a name all refuse to load. Catching those at startup means the failure appears immediately with a clear message, instead of surfacing hours later as a wrong reading nobody questions.
+
+An end-to-end check runs the simulator, poller and API together and confirms that live values land in their expected physical ranges.
 
 ---
 
 ## What this is not
 
-A single-process service writing to SQLite, suited to one site and a modest point count. A production deployment would want a time-series database in place of SQLite, Modbus RTU over serial alongside TCP, write support for setpoints, and authentication on the dashboard. Those omissions are deliberate.
+A single-process service writing to SQLite, sized for one site and a modest number of points. A production deployment would want a time-series database instead of SQLite, Modbus over serial alongside TCP, write support for changing setpoints, and authentication on the dashboard. Those omissions are deliberate, and naming them is more useful than pretending the scope is larger than it is.
 
-Nothing here belongs in a safety function. The system reads and reports, and does not control.
+Nothing here belongs in a safety function. The system reads and reports. It does not control.
 
 ---
 
