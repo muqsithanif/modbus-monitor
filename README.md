@@ -135,7 +135,7 @@ Every stored reading carries one, because a number without its quality cannot be
 pytest -q
 ```
 
-Thirty-two tests, aimed at the behaviour that is easy to get wrong rather than at accessors.
+Thirty-three tests, aimed at the behaviour that is easy to get wrong rather than at accessors.
 
 **Decoding.** A 32-bit value assembled with its two halves in the wrong order stays plausible while being wrong by orders of magnitude, which is why word order is declared rather than assumed. The value `0xFFFF` reads as 65535 or as −1 depending entirely on the declared type.
 
@@ -145,7 +145,7 @@ Thirty-two tests, aimed at the behaviour that is easy to get wrong rather than a
 
 Configuration validation is deliberately strict and runs at startup rather than on first use. A coil declared as a 16-bit integer, an alarm with no conditions, a low limit above its high limit, or two registers sharing a name all refuse to load. Catching those at startup means the failure appears immediately with a clear message, instead of surfacing hours later as a wrong reading nobody questions.
 
-An end-to-end check runs the simulator, poller and API together and confirms that live values land in their expected physical ranges.
+One test runs the simulator and the poller over a real TCP socket and checks that every configured register comes back with good quality and a plausible value. It exists because a pymodbus release changed the client signatures and every other test still passed.
 
 ---
 

@@ -63,13 +63,13 @@ class DeviceLink:
         kwargs = {"slave": self.spec.unit_id}
         try:
             if reg.function == "holding":
-                rr = await self.client.read_holding_registers(reg.address, count, **kwargs)
+                rr = await self.client.read_holding_registers(reg.address, count=count, **kwargs)
             elif reg.function == "input":
-                rr = await self.client.read_input_registers(reg.address, count, **kwargs)
+                rr = await self.client.read_input_registers(reg.address, count=count, **kwargs)
             elif reg.function == "coil":
-                rr = await self.client.read_coils(reg.address, 1, **kwargs)
+                rr = await self.client.read_coils(reg.address, count=1, **kwargs)
             else:
-                rr = await self.client.read_discrete_inputs(reg.address, 1, **kwargs)
+                rr = await self.client.read_discrete_inputs(reg.address, count=1, **kwargs)
         except Exception as exc:  # transport-level failure
             log.warning("%s/%s read error: %s", self.spec.name, reg.name, exc)
             return None
